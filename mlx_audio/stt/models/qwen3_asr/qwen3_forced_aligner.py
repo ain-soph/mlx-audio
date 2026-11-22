@@ -10,7 +10,12 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
-from .qwen3_asr import AudioEncoder, TextModel, _get_feat_extract_output_lengths
+from .qwen3_asr import (
+    AudioEncoder,
+    TextModel,
+    _get_feat_extract_output_lengths,
+    _merge_audio_features,
+)
 
 
 class ForceAlignProcessor:
@@ -500,32 +505,9 @@ class ForcedAlignerModel(nn.Module):
             audio_features = self.get_audio_features(
                 input_features, feature_attention_mask
             )
-            audio_features = audio_features.astype(inputs_embeds.dtype)
-
-            audio_token_mask = input_ids == self.config.audio_token_id
-
-            if audio_token_mask.any():
-                batch_size, seq_len, hidden_dim = inputs_embeds.shape
-                flat_mask = audio_token_mask.flatten()
-                flat_mask_np = np.array(flat_mask)
-                audio_indices = np.where(flat_mask_np)[0]
-
-                if len(audio_indices) > 0 and audio_features.shape[0] > 0:
-                    num_to_replace = min(len(audio_indices), audio_features.shape[0])
-                    flat_embeds = inputs_embeds.reshape(-1, hidden_dim)
-
-                    result_list = []
-                    audio_idx = 0
-                    for i in range(flat_embeds.shape[0]):
-                        if audio_idx < num_to_replace and i == audio_indices[audio_idx]:
-                            result_list.append(audio_features[audio_idx])
-                            audio_idx += 1
-                        else:
-                            result_list.append(flat_embeds[i])
-
-                    inputs_embeds = mx.stack(result_list, axis=0).reshape(
-                        batch_size, seq_len, hidden_dim
-                    )
+            inputs_embeds = _merge_audio_features(
+                inputs_embeds, input_ids, audio_features, self.config.audio_token_id
+            )
 
         hidden_states = self.model(inputs_embeds=inputs_embeds, cache=None)
 

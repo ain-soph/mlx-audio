@@ -47,6 +47,25 @@ def _audio_duration(wav: np.ndarray, sr: int) -> float:
     return len(wav) / sr
 
 
+def _merge_audio_features(
+    inputs_embeds: mx.array,
+    input_ids: mx.array,
+    audio_features: mx.array,
+    audio_token_id: int,
+) -> mx.array:
+    """Put audio_features[k] at the k-th audio token, in one gather."""
+    positions = np.flatnonzero(np.array(input_ids).reshape(-1) == audio_token_id)
+    num = min(len(positions), audio_features.shape[0])
+    if num == 0:
+        return inputs_embeds
+    shape = inputs_embeds.shape
+    flat = inputs_embeds.reshape(-1, shape[-1])
+    index = np.arange(flat.shape[0], dtype=np.int32)
+    index[positions[:num]] = flat.shape[0] + np.arange(num, dtype=np.int32)
+    rows = mx.concatenate([flat, audio_features[:num].astype(flat.dtype)], axis=0)
+    return mx.take(rows, mx.array(index), axis=0).reshape(shape)
+
+
 def split_audio_into_chunks(
     wav: np.ndarray,
     sr: int,
@@ -663,35 +682,12 @@ class Qwen3ASRModel(nn.Module):
         audio_features: mx.array,
     ) -> mx.array:
         """Build input embeddings with audio features merged in."""
-        inputs_embeds = self.model.embed_tokens(input_ids)
-        audio_features = audio_features.astype(inputs_embeds.dtype)
-
-        audio_token_mask = input_ids == self.config.audio_token_id
-
-        if audio_token_mask.any():
-            batch_size, seq_len, hidden_dim = inputs_embeds.shape
-            flat_mask = audio_token_mask.flatten()
-            flat_mask_np = np.array(flat_mask)
-            audio_indices = np.where(flat_mask_np)[0]
-
-            if len(audio_indices) > 0 and audio_features.shape[0] > 0:
-                num_to_replace = min(len(audio_indices), audio_features.shape[0])
-                flat_embeds = inputs_embeds.reshape(-1, hidden_dim)
-
-                result_list = []
-                audio_idx = 0
-                for i in range(flat_embeds.shape[0]):
-                    if audio_idx < num_to_replace and i == audio_indices[audio_idx]:
-                        result_list.append(audio_features[audio_idx])
-                        audio_idx += 1
-                    else:
-                        result_list.append(flat_embeds[i])
-
-                inputs_embeds = mx.stack(result_list, axis=0).reshape(
-                    batch_size, seq_len, hidden_dim
-                )
-
-        return inputs_embeds
+        return _merge_audio_features(
+            self.model.embed_tokens(input_ids),
+            input_ids,
+            audio_features,
+            self.config.audio_token_id,
+        )
 
     def _forward_with_embeds(
         self,
@@ -962,8 +958,13 @@ class Qwen3ASRModel(nn.Module):
         prefill_step_size: int = 2048,
         verbose: bool = False,
         system_prompt: str | None = None,
+        prompt_progress_callback: Optional[Callable[[int, int], None]] = None,
     ) -> Generator[Tuple[mx.array, mx.array], None, None]:
-        """Stream generate tokens from audio using mlx_lm generate_step."""
+        """Stream generate tokens from audio using mlx_lm generate_step.
+
+        ``prompt_progress_callback(processed, total)`` is called during prefill;
+        ``total`` is the prompt length in tokens.
+        """
         from mlx_audio.lm.generate import generate_step
 
         if not hasattr(self, "_tokenizer") or not hasattr(self, "_feature_extractor"):
@@ -987,9 +988,7 @@ class Qwen3ASRModel(nn.Module):
             mx.eval(audio_features)
             pbar.update(1)
 
-        # Free input features
         del input_features, feature_attention_mask
-        mx.clear_cache()
 
         # Step 2: Build input embeddings with audio merged
         with tqdm(
@@ -999,17 +998,13 @@ class Qwen3ASRModel(nn.Module):
             mx.eval(inputs_embeds)
             pbar.update(1)
 
-        # Free audio features
         del audio_features
-        mx.clear_cache()
 
         # Remove batch dim for generate_step
         input_embeddings = inputs_embeds[0]
         prompt = input_ids[0] if input_ids.ndim > 1 else input_ids
 
-        # Free the batched version
         del inputs_embeds
-        mx.clear_cache()
 
         # Progress bars
         prefill_pbar = None
@@ -1020,6 +1015,8 @@ class Qwen3ASRModel(nn.Module):
 
         def prefill_progress(processed: int, total: int):
             nonlocal gen_pbar
+            if prompt_progress_callback is not None:
+                prompt_progress_callback(processed, total)
             if prefill_pbar is not None:
                 if prefill_pbar.total != total:
                     prefill_pbar.total = total
@@ -1042,7 +1039,7 @@ class Qwen3ASRModel(nn.Module):
             sampler=sampler,
             logits_processors=logits_processors,
             prefill_step_size=prefill_step_size,
-            prompt_progress_callback=prefill_progress if verbose else None,
+            prompt_progress_callback=prefill_progress,
         ):
             if gen_pbar is not None:
                 gen_pbar.update(1)
@@ -1073,7 +1070,7 @@ class Qwen3ASRModel(nn.Module):
             Tuple of (text, prompt_tokens, generation_tokens).
         """
         generated_tokens = []
-        prompt_tokens = 0
+        prompt_lengths = []
 
         for token, _ in self.stream_generate(
             audio_chunk,
@@ -1084,17 +1081,12 @@ class Qwen3ASRModel(nn.Module):
             prefill_step_size=prefill_step_size,
             verbose=verbose,
             system_prompt=system_prompt,
+            prompt_progress_callback=lambda _, total: prompt_lengths.append(total),
         ):
-            if prompt_tokens == 0:
-                # Get prompt tokens from first iteration
-                _, _, num_audio_tokens = self._preprocess_audio(audio_chunk)
-                input_ids = self._build_prompt(
-                    num_audio_tokens, language, system_prompt
-                )
-                prompt_tokens = input_ids.shape[1]
             generated_tokens.append(int(token))
 
         text = self._tokenizer.decode(generated_tokens, skip_special_tokens=True)
+        prompt_tokens = prompt_lengths[0] if prompt_lengths else 0
         return text, prompt_tokens, len(generated_tokens)
 
     def _generate_chunks_batched(
@@ -1629,11 +1621,7 @@ class Qwen3ASRModel(nn.Module):
             language_tokens = []
             detokenizer = StreamingDetokenizer(self._tokenizer)
 
-            # Get prompt tokens for this chunk
-            _, _, num_audio_tokens = self._preprocess_audio(chunk_audio)
-            input_ids = self._build_prompt(num_audio_tokens, language, system_prompt)
-            chunk_prompt_tokens = input_ids.shape[1]
-            total_prompt_tokens += chunk_prompt_tokens
+            prompt_lengths = []
 
             for i, (token, _) in enumerate(
                 self.stream_generate(
@@ -1645,6 +1633,9 @@ class Qwen3ASRModel(nn.Module):
                     prefill_step_size=prefill_step_size,
                     verbose=verbose and len(chunks) == 1,
                     system_prompt=system_prompt,
+                    prompt_progress_callback=lambda _, total: prompt_lengths.append(
+                        total
+                    ),
                 )
             ):
                 token = int(token)
@@ -1681,6 +1672,7 @@ class Qwen3ASRModel(nn.Module):
                 )
 
             # Update token counts
+            total_prompt_tokens += prompt_lengths[0] if prompt_lengths else 0
             total_generation_tokens += token_count
 
             # Yield final result for this chunk
