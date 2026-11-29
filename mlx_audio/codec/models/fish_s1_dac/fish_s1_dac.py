@@ -312,6 +312,8 @@ class CausalConvNet(nn.Module):
         self.kernel_size = (kernel_size - 1) * dilation + 1
         self.padding = self.kernel_size - self.stride
         self._buffer = None
+        # Set by DAC's chunked encode; not inside mx.compile (it evaluates).
+        self.eager_state = False
 
     def __call__(self, x: mx.array) -> mx.array:
         pad = self.padding
@@ -338,6 +340,10 @@ class CausalConvNet(nn.Module):
                 x = mx.concatenate([self._buffer, x], axis=-1)
             # A slice is a view that keeps all of x alive; copy the tail out.
             self._buffer = mx.contiguous(x[..., -self.padding :])
+            if self.eager_state:
+                # Left lazy, the copy would hold x until the whole chunk is
+                # evaluated, and every other conv's input with it.
+                mx.async_eval(self._buffer)
         return self.conv(x)
 
     def reset_state(self):
@@ -881,6 +887,7 @@ class WindowLimitedTransformer(Transformer):
         # positions instead (see _rope_rows), so the output does not depend on
         # how the stream was chunked. DAC's chunked encode sets it.
         self.extend_rope = False
+        self.eager_state = False  # as in CausalConvNet
         self._rope_is_bf16 = None
 
     def _rope_rows(self, start: int, stop: int) -> mx.array:
@@ -990,6 +997,8 @@ class WindowLimitedTransformer(Transformer):
                 cache = tuple(
                     mx.contiguous(t[:, max(0, t.shape[1] - keep) :]) for t in cache
                 )
+                if self.eager_state:
+                    mx.async_eval(cache)
             new_caches.append(cache)
         self._cache = new_caches
 
@@ -1509,9 +1518,11 @@ class DAC(nn.Module):
         stateful = self._encode_stateful_modules()
         for module in stateful:
             module.reset_state()
+            # Encode-side only. Evaluating the carried state as it is made
+            # frees each layer's input early; continuing the RoPE table keeps
+            # the codes of inputs past it independent of chunk_seconds.
+            module.eager_state = True
             if isinstance(module, WindowLimitedTransformer):
-                # Encode-side only; continuing the RoPE table keeps the codes
-                # of inputs past it independent of chunk_seconds.
                 module.extend_rope = True
         pieces = []
         try:
