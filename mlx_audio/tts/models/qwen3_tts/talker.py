@@ -201,19 +201,14 @@ class TalkerRotaryEmbedding(nn.Module):
                 (3, position_ids.shape[0], position_ids.shape[1]),
             )
 
-        # Expand inv_freq: [1, 1, head_dim/2, 1]
-        inv_freq = mx.broadcast_to(
-            self._inv_freq[None, None, :, None].astype(mx.float32),
-            (3, position_ids.shape[1], self._inv_freq.shape[0], 1),
+        # Angles position * inv_freq: [3, batch, seq_len, head_dim/2]. An
+        # elementwise product, not a K=1 matmul: float32 matmuls may run as
+        # TF32 on the GPU (MLX_ENABLE_TF32), which rounds the operands to a
+        # 10-bit mantissa and puts errors that grow with the position into
+        # the angles. The product is exact FP32, like the reference model.
+        freqs = position_ids.astype(mx.float32)[..., None] * self._inv_freq.astype(
+            mx.float32
         )
-
-        # position_ids: [3, batch, 1, seq_len]
-        pos = mx.expand_dims(position_ids.astype(mx.float32), axis=2)
-
-        # Compute frequencies: [3, batch, head_dim/2, seq_len]
-        freqs = inv_freq @ pos
-        # Transpose: [3, batch, seq_len, head_dim/2]
-        freqs = mx.swapaxes(freqs, 2, 3)
 
         # Apply interleaved MRoPE to combine the 3 modalities
         freqs = self.apply_interleaved_mrope(freqs, self.mrope_section)

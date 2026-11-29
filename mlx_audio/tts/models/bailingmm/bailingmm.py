@@ -319,12 +319,9 @@ class MingBailingMoe3DRotaryEmbedding(nn.Module):
                 (3, position_ids.shape[0], position_ids.shape[1]),
             )
 
-        inv_freq = mx.broadcast_to(
-            self._inv_freq[None, None, :, None],
-            (3, position_ids.shape[1], self._inv_freq.shape[0], 1),
-        )
-        pos = mx.expand_dims(position_ids.astype(mx.float32), axis=2)
-        freqs = mx.swapaxes(inv_freq @ pos, 2, 3)
+        # Elementwise, not a K=1 matmul: float32 matmuls may run as TF32 on
+        # the GPU (MLX_ENABLE_TF32) and lose precision as positions grow.
+        freqs = position_ids.astype(mx.float32)[..., None] * self._inv_freq
         emb = mx.concatenate([freqs, freqs], axis=-1)
         return mx.cos(emb).astype(x.dtype), mx.sin(emb).astype(x.dtype)
 
