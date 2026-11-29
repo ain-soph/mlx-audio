@@ -412,5 +412,37 @@ class TestFishS1DAC(unittest.TestCase):
         for codes in results:
             self.assertTrue(mx.array_equal(codes, reference).item())
 
+    def test_chunked_encode_past_rope_table_ignores_chunk_size(self):
+        # Past the table the encode side continues it at absolute positions,
+        # so the codes do not depend on chunk_seconds.
+        with mx.stream(mx.cpu):
+            audio = _random_audio(4100)
+            model = _tiny_encoding_dac(block_size=600)
+            first, _ = model.encode(audio, chunk_seconds=_seconds(model, 3))
+            second, _ = model.encode(audio, chunk_seconds=_seconds(model, 11))
+            self.assertTrue(mx.array_equal(first, second).item())
+
+    def test_continued_rope_rows_match_table_and_its_rounding(self):
+        with mx.stream(mx.cpu):
+            model = _tiny_encoding_dac(block_size=4096)
+            tf = model.encoder.block[2].block[5]
+            full = tf.freqs_cis
+            for bf16 in (False, True):
+                table = full[:600]
+                if bf16:
+                    table = table.astype(mx.bfloat16).astype(mx.float32)
+                tf.freqs_cis = table
+                tf.reset_state()
+                rows = tf._rope_rows(590, 700)
+                self.assertTrue(mx.array_equal(rows[:10], table[590:]).item())
+                expected = full[600:700]
+                if bf16:
+                    expected = expected.astype(mx.bfloat16).astype(mx.float32)
+                tol = 1e-2 if bf16 else 1e-4
+                self.assertLess(mx.abs(rows[10:] - expected).max().item(), tol)
+                if bf16:
+                    back = rows.astype(mx.bfloat16).astype(mx.float32)
+                    self.assertTrue(mx.array_equal(back, rows).item())
+
 if __name__ == "__main__":
     unittest.main()

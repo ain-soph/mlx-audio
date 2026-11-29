@@ -873,6 +873,40 @@ class WindowLimitedTransformer(Transformer):
         )
         self._cache = None
         self._position = 0
+        # Past the RoPE table, step() rebases positions onto the cached window
+        # by default. With extend_rope it continues the table at absolute
+        # positions instead (see _rope_rows), so the output does not depend on
+        # how the stream was chunked. DAC's chunked encode sets it.
+        self.extend_rope = False
+        self._rope_is_bf16 = None
+
+    def _rope_rows(self, start: int, stop: int) -> mx.array:
+        """RoPE rows for absolute positions [start, stop). Rows past the table
+        are computed as precompute_freqs_cis does, with float64 angles, and
+        rounded to bfloat16 when the table holds bfloat16 values (as converted
+        checkpoints do), so they continue the table the model was run with."""
+        table = self.freqs_cis
+        size = int(table.shape[0])
+        if stop <= size:
+            return table[start:stop]
+        if self._rope_is_bf16 is None:
+            rounded = table.astype(mx.bfloat16).astype(table.dtype)
+            self._rope_is_bf16 = bool(mx.array_equal(rounded, table).item())
+        dim = self.config.head_dim
+        inv_freq = 1.0 / (
+            int(self.config.rope_base) ** (mx.arange(0, dim, 2, dtype=mx.float32) / dim)
+        )
+        positions = np.arange(max(start, size), stop, dtype=np.float64)
+        angles = np.outer(positions, np.array(inv_freq).astype(np.float64))
+        extra = mx.array(
+            np.stack([np.cos(angles), np.sin(angles)], axis=-1).astype(np.float32)
+        )
+        if self._rope_is_bf16:
+            extra = extra.astype(mx.bfloat16)
+        extra = extra.astype(table.dtype)
+        if start >= size:
+            return extra
+        return mx.concatenate([table[start:], extra], axis=0)
 
     def make_window_limited_mask(self, max_length: int) -> mx.array:
         row_indices = mx.arange(max_length)[:, None]
@@ -922,8 +956,11 @@ class WindowLimitedTransformer(Transformer):
         total = cached + int(x.shape[1])
         # Use the same absolute RoPE rows as a full decode while the stream fits
         # the table (converted checkpoints may store it in bfloat16, so rows are not
-        # exactly shift-invariant). Past that, rebase onto the cached window.
-        start = min(self._position - cached, self.config.block_size - total)
+        # exactly shift-invariant). Past that, rebase onto the cached window,
+        # or with extend_rope keep absolute positions on a continued table.
+        start = self._position - cached
+        if not (self.extend_rope and self.freqs_cis is not None):
+            start = min(start, self.config.block_size - total)
         if start < 0:
             raise ValueError(
                 f"Streaming chunk of {x.shape[1]} frames exceeds the transformer "
@@ -937,7 +974,7 @@ class WindowLimitedTransformer(Transformer):
             mask = mask & (cols > rows - self.window_size)
         mask = mx.where(mask, 0.0, -1e9).astype(x.dtype)[None, None]
         freqs_cis = (
-            None if self.freqs_cis is None else self.freqs_cis[start : start + total]
+            None if self.freqs_cis is None else self._rope_rows(start, start + total)
         )
 
         caches = self._cache or [None] * len(self.layers)
@@ -961,6 +998,7 @@ class WindowLimitedTransformer(Transformer):
     def reset_state(self):
         self._cache = None
         self._position = 0
+        self._rope_is_bf16 = None  # re-checked in case new weights were loaded
 
 
 class DownsampleResidualVectorQuantize(nn.Module):
@@ -1459,6 +1497,10 @@ class DAC(nn.Module):
         stateful = self._encode_stateful_modules()
         for module in stateful:
             module.reset_state()
+            if isinstance(module, WindowLimitedTransformer):
+                # Encode-side only; continuing the RoPE table keeps the codes
+                # of inputs past it independent of chunk_seconds.
+                module.extend_rope = True
         pieces = []
         try:
             for start in range(0, int(audio_data.shape[-1]), chunk):
