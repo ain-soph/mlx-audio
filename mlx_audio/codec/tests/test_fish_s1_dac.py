@@ -348,5 +348,69 @@ class TestFishS1DAC(unittest.TestCase):
             second, _ = model.encode(audio, chunk_seconds=seconds)
             self.assertTrue(mx.array_equal(first, second).item())
 
+    def test_chunked_encode_matches_full_with_fewer_quantizers(self):
+        with mx.stream(mx.cpu):
+            model = _tiny_encoding_dac()
+            audio = _random_audio(2048)
+            full, _ = model.encode(audio, n_quantizers=1, chunk_seconds=None)
+            chunked, _ = model.encode(
+                audio, n_quantizers=1, chunk_seconds=_seconds(model, 9)
+            )
+            self.assertEqual(full.shape[1], 2)
+            self.assertTrue(mx.array_equal(chunked, full).item())
+
+    def test_one_pass_rejects_input_past_rope_table(self):
+        with mx.stream(mx.cpu):
+            model = _tiny_encoding_dac(block_size=600)
+            with self.assertRaises(ValueError):
+                model.encode(_random_audio(4100), chunk_seconds=None)
+
+    def test_streaming_state_does_not_keep_its_source(self):
+        # Buffers and caches are copies of the kept tail, not views that
+        # would hold each chunk's whole activations until the next chunk.
+        with mx.stream(mx.cpu):
+            model = _tiny_encoding_dac()
+            model.fold_weight_norm()  # else each step re-materializes kernels
+            audio = _random_audio(2048)
+            mx.eval(model.parameters(), audio)
+            stateful = model._encode_stateful_modules()
+            for module in stateful:
+                module.reset_state()
+            base = mx.get_active_memory()
+            codes = model.quantizer.encode_step(model.encoder.step(audio))
+            state = [m._buffer for m in stateful if getattr(m, "_buffer", None) is not None]
+            state += [t for m in stateful if getattr(m, "_cache", None) for kv in m._cache for t in kv]
+            mx.eval(codes, state)
+            del codes
+            held = mx.get_active_memory() - base
+            kept = sum(t.nbytes for t in state)
+            for module in stateful:
+                module.reset_state()
+            # One 32-channel activation of the chunk alone is 256 KiB.
+            self.assertLess(held, kept + 64 * 1024)
+
+    def test_concurrent_chunked_encodes_match(self):
+        model = _tiny_encoding_dac()
+        audio = _random_audio(4100)
+        seconds = _seconds(model, 3)
+        with mx.stream(mx.cpu):
+            reference, _ = model.encode(audio, chunk_seconds=None)
+        mx.eval(model.parameters(), audio, reference)
+        results = [None] * 4
+
+        def run(i):
+            with mx.stream(mx.cpu):
+                codes, _ = model.encode(audio, chunk_seconds=seconds)
+                mx.eval(codes)
+                results[i] = codes
+
+        threads = [threading.Thread(target=run, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        for codes in results:
+            self.assertTrue(mx.array_equal(codes, reference).item())
+
 if __name__ == "__main__":
     unittest.main()
