@@ -372,73 +372,134 @@ class Model(nn.Module):
         audio_data_seqlens: mx.array,
     ) -> Tuple[mx.array, List[mx.array]]:
         lengths = [int(x) for x in np.array(audio_data_seqlens).reshape(-1)]
+        (features,) = self._encode_audio_groups([(audio_data, lengths)])
+        return features
+
+    def _encode_audio_groups(
+        self,
+        groups: Sequence[Tuple[mx.array, List[int]]],
+    ) -> List[Tuple[mx.array, List[mx.array]]]:
+        """Encode the audio of several prompts in shared encoder batches.
+
+        ``groups`` holds one ``(mel batch, lengths)`` pair per prompt. The
+        encoder runs on fixed windows of ``2 * n_window`` mel frames, so the
+        windows of all prompts are packed into the same ``conv_chunksize``
+        batches and split again afterwards.
+        """
         chunk_frames = int(self.config.audio_config.n_window * 2)
         chunks: List[mx.array] = []
         chunk_lengths: List[int] = []
+        owners: List[int] = []
 
-        for mel, length in zip(audio_data, lengths):
-            start = 0
-            while start < length:
-                end = min(start + chunk_frames, length)
-                chunks.append(mel[:, start:end])
-                chunk_lengths.append(end - start)
-                start = end
+        for group_idx, (audio_data, lengths) in enumerate(groups):
+            for mel, length in zip(audio_data, lengths):
+                start = 0
+                while start < length:
+                    end = min(start + chunk_frames, length)
+                    chunks.append(mel[:, start:end])
+                    chunk_lengths.append(end - start)
+                    owners.append(group_idx)
+                    start = end
 
-        if not chunks:
-            empty = mx.zeros((0, self.config.audio_config.output_dim))
-            return empty, [empty for _ in range(len(self.deepstack_audio_merger_list))]
-
-        max_len = max(chunk_lengths)
-        padded_chunks = []
-        for chunk in chunks:
-            if chunk.shape[1] < max_len:
-                chunk = mx.pad(chunk, ((0, 0), (0, max_len - chunk.shape[1])))
-            padded_chunks.append(chunk)
-
-        batch = mx.stack(padded_chunks, axis=0)
-        out_parts: List[mx.array] = []
-        deepstack_parts: List[List[mx.array]] = [
-            [] for _ in range(len(self.deepstack_audio_merger_list))
+        num_deepstack = len(self.deepstack_audio_merger_list)
+        out_parts: List[List[mx.array]] = [[] for _ in groups]
+        deepstack_parts: List[List[List[mx.array]]] = [
+            [[] for _ in range(num_deepstack)] for _ in groups
         ]
-        conv_batch = max(int(self.config.audio_config.conv_chunksize), 1)
+        if chunks:
+            max_len = max(chunk_lengths)
+            padded_chunks = []
+            for chunk in chunks:
+                if chunk.shape[1] < max_len:
+                    chunk = mx.pad(chunk, ((0, 0), (0, max_len - chunk.shape[1])))
+                padded_chunks.append(chunk)
 
-        for start in range(0, len(chunk_lengths), conv_batch):
-            end = min(start + conv_batch, len(chunk_lengths))
-            batch_lens = chunk_lengths[start:end]
-            encoded, deepstack = self.audio_encoder(
-                batch[start:end],
-                mx.array(batch_lens, dtype=mx.int32),
-                output_deepstack_hidden_states=bool(self.deepstack_audio_merger_list),
-            )
-            for local_idx, raw_len in enumerate(batch_lens):
-                down_len = self.audio_encoder.compute_downsampled_length(raw_len)
-                out_parts.append(encoded[local_idx, :down_len])
-                for ds_idx, ds in enumerate(deepstack[: len(deepstack_parts)]):
-                    deepstack_parts[ds_idx].append(ds[local_idx, :down_len])
+            batch = mx.stack(padded_chunks, axis=0)
+            conv_batch = max(int(self.config.audio_config.conv_chunksize), 1)
 
-        audio_embeds = mx.concatenate(out_parts, axis=0)
-        deepstack_embeds = [
-            mx.concatenate(parts, axis=0) if parts else mx.zeros_like(audio_embeds)
-            for parts in deepstack_parts
-        ]
-        return audio_embeds, deepstack_embeds
+            for start in range(0, len(chunk_lengths), conv_batch):
+                end = min(start + conv_batch, len(chunk_lengths))
+                batch_lens = chunk_lengths[start:end]
+                encoded, deepstack = self.audio_encoder(
+                    batch[start:end],
+                    mx.array(batch_lens, dtype=mx.int32),
+                    output_deepstack_hidden_states=bool(num_deepstack),
+                )
+                for local_idx, raw_len in enumerate(batch_lens):
+                    owner = owners[start + local_idx]
+                    down_len = self.audio_encoder.compute_downsampled_length(raw_len)
+                    out_parts[owner].append(encoded[local_idx, :down_len])
+                    for ds_idx, ds in enumerate(deepstack[:num_deepstack]):
+                        deepstack_parts[owner][ds_idx].append(
+                            ds[local_idx, :down_len]
+                        )
+
+        results = []
+        for parts, ds_parts in zip(out_parts, deepstack_parts):
+            if not parts:
+                empty = mx.zeros((0, self.config.audio_config.output_dim))
+                results.append((empty, [empty for _ in range(num_deepstack)]))
+                continue
+            audio_embeds = mx.concatenate(parts, axis=0)
+            deepstack_embeds = [
+                mx.concatenate(p, axis=0) if p else mx.zeros_like(audio_embeds)
+                for p in ds_parts
+            ]
+            results.append((audio_embeds, deepstack_embeds))
+        return results
 
     def _build_prompt_embeddings(
         self,
         processed: ProcessorOutput,
+    ) -> Tuple[mx.array, mx.array, Optional[List[mx.array]], int]:
+        return self._build_prompt_embeddings_batch([processed])[0]
+
+    def _build_prompt_embeddings_batch(
+        self,
+        processed_list: Sequence[ProcessorOutput],
+    ) -> List[Tuple[mx.array, mx.array, Optional[List[mx.array]], int]]:
+        """Prompt embeddings for several prompts; their audio shares encoder batches."""
+        dtype = self.audio_encoder.conv1.weight.dtype
+        with_audio = [
+            index
+            for index, processed in enumerate(processed_list)
+            if processed.audio_data is not None
+            and processed.audio_data_seqlens is not None
+        ]
+        encoded = self._encode_audio_groups(
+            [
+                (
+                    processed_list[index].audio_data.astype(dtype),
+                    [
+                        int(x)
+                        for x in np.array(
+                            processed_list[index].audio_data_seqlens
+                        ).reshape(-1)
+                    ],
+                )
+                for index in with_audio
+            ]
+        )
+        features_by_index = dict(zip(with_audio, encoded))
+        return [
+            self._merge_prompt_embeddings(processed, features_by_index.get(index))
+            for index, processed in enumerate(processed_list)
+        ]
+
+    def _merge_prompt_embeddings(
+        self,
+        processed: ProcessorOutput,
+        features: Optional[Tuple[mx.array, List[mx.array]]],
     ) -> Tuple[mx.array, mx.array, Optional[List[mx.array]], int]:
         input_ids = processed.input_ids.astype(mx.int32)
         audio_mask = processed.audio_input_mask.astype(mx.bool_)
         text_ids = mx.where(audio_mask, 0, input_ids)
         inputs_embeds = self.language_model.embed_tokens(text_ids[None])
 
-        if processed.audio_data is None or processed.audio_data_seqlens is None:
+        if features is None:
             return input_ids, inputs_embeds, None, int(input_ids.shape[0])
 
-        audio_features, deepstack_features = self._encode_audio_chunks(
-            processed.audio_data.astype(self.audio_encoder.conv1.weight.dtype),
-            processed.audio_data_seqlens,
-        )
+        audio_features, deepstack_features = features
         audio_features = self.audio_adapter(audio_features).astype(inputs_embeds.dtype)
         expected = int(np.array(mx.sum(audio_mask.astype(mx.int32))))
         if expected != int(audio_features.shape[0]):
