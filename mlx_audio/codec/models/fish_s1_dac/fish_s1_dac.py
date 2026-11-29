@@ -258,6 +258,11 @@ class WNConvTranspose1d(_WeightNorm):
         return y.swapaxes(1, 2)
 
 
+# DAC.encode streams inputs longer than this through the causal codec in
+# chunks of this length, so its memory stays flat with the input length.
+ENCODE_CHUNK_SECONDS = 30.0
+
+
 def _step(layer: nn.Module, x: mx.array) -> mx.array:
     """Streams through a layer: stateful layers define step(), the rest are pointwise."""
     return layer.step(x) if hasattr(layer, "step") else layer(x)
@@ -311,9 +316,17 @@ class CausalConvNet(nn.Module):
         return self.conv(x)
 
     def step(self, x: mx.array) -> mx.array:
-        """Streaming forward that carries the causal left context between calls."""
-        if self.stride != 1:
-            raise NotImplementedError("Streaming requires stride 1.")
+        """Streaming forward that carries the causal left context between calls.
+
+        A strided conv needs every chunk to be a multiple of its stride: the
+        kept kernel_size - stride samples then start exactly at the next
+        output's window, so the chunks tile the full-length conv.
+        """
+        if int(x.shape[-1]) % self.stride != 0:
+            raise ValueError(
+                f"Streaming chunk of {x.shape[-1]} samples is not a multiple of "
+                f"the conv stride {self.stride}."
+            )
         if self.padding > 0:
             if self._buffer is None:
                 x = mx.pad(x, [(0, 0), (0, 0), (self.padding, 0)])
@@ -1053,6 +1066,22 @@ class DownsampleResidualVectorQuantize(nn.Module):
             codebook_loss=codebook_loss,
         )
 
+    def encode_step(
+        self, z: mx.array, n_quantizers: Optional[int] = None
+    ) -> mx.array:
+        """Streaming codes of new encoder frames; see DAC.encode(chunk_seconds=...).
+
+        Only the codes path of __call__: the causal downsample and pre_module
+        carry their left context, the quantizers are per frame.
+        """
+        for block in self.downsample:
+            for layer in block:
+                z = _step(layer, z)
+        z = _step(self.pre_module, z)
+        semantic_z, semantic_codes = self.semantic_quantizer(z)[:2]
+        codes = self.quantizer(z - semantic_z, n_quantizers=n_quantizers)[1]
+        return mx.concatenate([semantic_codes, codes], axis=1)
+
     def decode(self, indices: mx.array) -> mx.array:
         z_q = self.post_module(self._codes_to_latents(indices))
         for block in self.upsample:
@@ -1167,6 +1196,11 @@ class EncoderBlock(nn.Module):
             x = layer(x)
         return x
 
+    def step(self, x: mx.array) -> mx.array:
+        for layer in self.block:
+            x = _step(layer, x)
+        return x
+
 
 class Encoder(nn.Module):
     def __init__(
@@ -1202,6 +1236,14 @@ class Encoder(nn.Module):
     def __call__(self, x: mx.array) -> mx.array:
         for layer in self.block:
             x = layer(x)
+        return x
+
+    def step(self, x: mx.array) -> mx.array:
+        """Streaming forward; chunks must be multiples of the total stride."""
+        if not isinstance(self.block[0], CausalWNConv1d):
+            raise NotImplementedError("Streaming requires a causal codec.")
+        for layer in self.block:
+            x = _step(layer, x)
         return x
 
 
@@ -1337,8 +1379,15 @@ class DAC(nn.Module):
         audio_data: mx.array,
         audio_lengths: Optional[mx.array] = None,
         n_quantizers: Optional[int] = None,
+        chunk_seconds: Optional[float] = ENCODE_CHUNK_SECONDS,
         **kwargs,
     ):
+        """Audio [batch, 1, samples] -> (codes [batch, codebooks, frames], frames).
+
+        A causal codec encodes inputs longer than chunk_seconds in chunks
+        (see _encode_chunked) so memory does not grow with their length;
+        shorter inputs, or chunk_seconds=None, run in one pass as before.
+        """
         if audio_data.ndim == 2:
             audio_data = audio_data[:, None, :]
 
@@ -1348,11 +1397,67 @@ class DAC(nn.Module):
         if audio_lengths is None:
             audio_lengths = mx.array([length + right_pad], dtype=mx.int32)
 
-        z = self.encoder(audio_data)
-        vq_results = self.quantizer(z, n_quantizers=n_quantizers, **kwargs)
-        indices = vq_results.codes
+        chunk = self._encode_chunk_samples(chunk_seconds)
+        if chunk is not None and audio_data.shape[-1] > chunk and not kwargs:
+            indices = self._encode_chunked(audio_data, chunk, n_quantizers)
+        else:
+            z = self.encoder(audio_data)
+            vq_results = self.quantizer(z, n_quantizers=n_quantizers, **kwargs)
+            indices = vq_results.codes
         indices_lens = mx.ceil(audio_lengths / self.frame_length).astype(mx.int32)
         return indices, indices_lens
+
+    def _encode_chunk_samples(self, chunk_seconds: Optional[float]) -> Optional[int]:
+        if chunk_seconds is None or not self.causal:
+            return None
+        if chunk_seconds <= 0:
+            raise ValueError(f"chunk_seconds must be positive; got {chunk_seconds}")
+        frames = max(1, round(chunk_seconds * self.sample_rate / self.frame_length))
+        return frames * self.frame_length
+
+    def _encode_stateful_modules(self) -> List[nn.Module]:
+        """Modules on the codes path that carry streaming state. The decode
+        side (post_module, upsample, decoder) is separate and left alone."""
+        roots = [self.encoder, self.quantizer.pre_module]
+        roots += [layer for block in self.quantizer.downsample for layer in block]
+        found = []
+        for root in roots:
+            for _, module in root.named_modules():
+                if isinstance(module, (CausalConvNet, WindowLimitedTransformer)):
+                    found.append(module)
+        return found
+
+    def _encode_chunked(
+        self, audio_data: mx.array, chunk: int, n_quantizers: Optional[int]
+    ) -> mx.array:
+        """Streams frame_length-aligned chunks through the causal encoder and
+        the quantizer's downsample + pre_module, carrying each conv's left
+        context and each windowed transformer's KV cache. Every output frame
+        then sees the same inputs as in one pass over the whole input, so
+        memory stays flat with the input length.
+        """
+        stateful = self._encode_stateful_modules()
+        for module in stateful:
+            module.reset_state()
+        pieces = []
+        try:
+            for start in range(0, int(audio_data.shape[-1]), chunk):
+                z = self.encoder.step(audio_data[..., start : start + chunk])
+                codes = self.quantizer.encode_step(z, n_quantizers)
+                state = []
+                for module in stateful:
+                    if isinstance(module, CausalConvNet):
+                        if module._buffer is not None:
+                            state.append(module._buffer)
+                    elif module._cache is not None:
+                        state.extend(t for kv in module._cache for t in kv)
+                # Evaluating the carried state too cuts each chunk's graph.
+                mx.eval(codes, state)
+                pieces.append(codes)
+        finally:
+            for module in stateful:
+                module.reset_state()
+        return mx.concatenate(pieces, axis=-1)
 
     def decode(self, indices: mx.array, feature_lengths: mx.array):
         if indices.ndim == 2:
