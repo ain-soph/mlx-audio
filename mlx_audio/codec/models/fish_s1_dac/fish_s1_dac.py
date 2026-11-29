@@ -1528,10 +1528,14 @@ class DAC(nn.Module):
         try:
             length = int(audio_data.shape[-1])
             for start in range(0, padded, chunk):
-                stop = min(start + chunk, padded)
-                piece = audio_data[..., start : min(stop, length)]
-                if stop > length:
-                    piece = mx.pad(piece, [(0, 0), (0, 0), (0, stop - length)])
+                # The last chunk is zero-padded to a whole chunk too: the codec
+                # is causal, so the frames past the input change nothing before
+                # them and are dropped, and every chunk runs the same kernels.
+                # (Some lengths pick GPU kernels with larger working sets: a
+                # 401-frame last chunk peaked 1 GB above the 431-frame ones.)
+                piece = audio_data[..., start : min(start + chunk, length)]
+                if piece.shape[-1] < chunk:
+                    piece = mx.pad(piece, [(0, 0), (0, 0), (0, chunk - piece.shape[-1])])
                 z = self.encoder.step(piece)
                 codes = self.quantizer.encode_step(z, n_quantizers)
                 state = []
@@ -1547,7 +1551,9 @@ class DAC(nn.Module):
         finally:
             for module in stateful:
                 module.reset_state()
-        return mx.concatenate(pieces, axis=-1)
+        # Every chunk gives the same number of frames; keep those of the input.
+        keep = padded * int(pieces[0].shape[-1]) // chunk
+        return mx.concatenate(pieces, axis=-1)[..., :keep]
 
     def decode(self, indices: mx.array, feature_lengths: mx.array):
         if indices.ndim == 2:
