@@ -68,6 +68,68 @@ def _stream(model: DAC, codes: mx.array, chunk: int) -> mx.array:
     return mx.concatenate(chunks, axis=-1)
 
 
+def _tiny_encoding_dac(block_size: int = 4096) -> DAC:
+    """Encode side with both windowed transformers: the encoder's (window 512,
+    as in the real codec) and the quantizer's pre_module (window 4)."""
+    mx.random.seed(0)
+
+    def window(dim: int, size: int) -> WindowLimitedTransformer:
+        return WindowLimitedTransformer(
+            causal=True,
+            window_size=size,
+            input_dim=dim,
+            config=ModelArgs(
+                block_size=block_size,
+                n_layer=2,
+                n_head=2,
+                dim=dim,
+                intermediate_size=2 * dim,
+                head_dim=dim // 2,
+            ),
+        )
+
+    quantizer = DownsampleResidualVectorQuantize(
+        input_dim=16,
+        n_codebooks=2,
+        codebook_dim=4,
+        codebook_size=16,
+        semantic_codebook_size=32,
+        downsample_factor=(2,),
+        pre_module=window(16, 4),
+        post_module=Identity(),
+    )
+    return DAC(
+        encoder_dim=32,
+        encoder_rates=[2, 2],
+        latent_dim=16,
+        decoder_dim=16,
+        decoder_rates=[2, 2],
+        quantizer=quantizer,
+        sample_rate=44100,
+        causal=True,
+        encoder_transformer_layers=[0, 2],
+        decoder_transformer_layers=[0, 0],
+        transformer_general_config=lambda **kw: ModelArgs(
+            block_size=block_size,
+            n_layer=kw["n_layer"],
+            n_head=kw["n_head"],
+            dim=kw["dim"],
+            intermediate_size=kw["intermediate_size"],
+            head_dim=kw["dim"] // kw["n_head"],
+        ),
+    )
+
+
+def _random_audio(samples: int) -> mx.array:
+    mx.random.seed(2)
+    return mx.random.normal((1, 1, samples)) * 0.3
+
+
+def _seconds(model: DAC, frames: int) -> float:
+    """chunk_seconds that gives chunks of this many codec frames."""
+    return frames * model.frame_length / model.sample_rate
+
+
 class TestFishS1DAC(unittest.TestCase):
     def test_tiny_encode_decode(self):
         quantizer = DownsampleResidualVectorQuantize(
@@ -214,6 +276,77 @@ class TestFishS1DAC(unittest.TestCase):
         weights["quantizer.post_module.causal_mask"] = mx.ones((64, 64), dtype=mx.bool_)
         model.load_weights(list(model.sanitize(weights).items()), strict=True)
 
+
+    def test_chunked_encode_matches_full_encode(self):
+        # 4100 samples: 1025 encoder frames, past the 512-frame window, and
+        # padded to whole frames. Chunks of 1, 7 and 64 frames.
+        with mx.stream(mx.cpu):
+            model = _tiny_encoding_dac()
+            audio = _random_audio(4100)
+            full, full_lens = model.encode(audio, chunk_seconds=None)
+            for frames in (1, 7, 64):
+                chunked, lens = model.encode(
+                    audio, chunk_seconds=_seconds(model, frames)
+                )
+                self.assertEqual(chunked.shape, full.shape)
+                self.assertTrue(mx.array_equal(chunked, full).item(), frames)
+                self.assertTrue(mx.array_equal(lens, full_lens).item())
+
+    def test_chunked_encoder_latents_match_full(self):
+        with mx.stream(mx.cpu):
+            model = _tiny_encoding_dac()
+            audio = _random_audio(4096)
+            full = model.encoder(audio)
+            for module in model._encode_stateful_modules():
+                module.reset_state()
+            pieces = [
+                model.encoder.step(audio[..., s : s + 256]) for s in range(0, 4096, 256)
+            ]
+            chunked = mx.concatenate(pieces, axis=-1)
+            self.assertEqual(chunked.shape, full.shape)
+            self.assertLess(mx.abs(chunked - full).max().item(), 1e-5)
+
+    def test_short_input_encodes_in_one_pass(self):
+        with mx.stream(mx.cpu):
+            model = _tiny_encoding_dac()
+            audio = _random_audio(1000)
+            one_pass, _ = model.encode(audio, chunk_seconds=None)
+            default, _ = model.encode(audio, chunk_seconds=_seconds(model, 63))
+            self.assertTrue(mx.array_equal(one_pass, default).item())
+
+    def test_chunked_encode_continues_past_rope_table(self):
+        # 1025 encoder frames through a 600-row RoPE table: positions rebase
+        # onto the cached window, which matches a table that covers them.
+        with mx.stream(mx.cpu):
+            audio = _random_audio(4100)
+            reference, _ = _tiny_encoding_dac(block_size=4096).encode(
+                audio, chunk_seconds=None
+            )
+            chunked, _ = _tiny_encoding_dac(block_size=600).encode(
+                audio, chunk_seconds=_seconds(_tiny_encoding_dac(), 4)
+            )
+            self.assertTrue(mx.array_equal(chunked, reference).item())
+
+    def test_chunked_encode_leaves_streaming_decode_state(self):
+        with mx.stream(mx.cpu):
+            model = _tiny_streaming_dac()
+            codes = _random_codes(12)
+            reference = _stream(model, codes, 3)
+            model.reset_streaming_state()
+            first = model.streaming_step(codes[:, :, :6])
+            model.encode(_random_audio(600), chunk_seconds=_seconds(model, 2))
+            second = model.streaming_step(codes[:, :, 6:])
+            streamed = mx.concatenate([first, second], axis=-1)
+            self.assertLess(mx.abs(streamed - reference).max().item(), 1e-6)
+
+    def test_chunked_encode_state_resets_between_calls(self):
+        with mx.stream(mx.cpu):
+            model = _tiny_encoding_dac()
+            audio = _random_audio(2048)
+            seconds = _seconds(model, 5)
+            first, _ = model.encode(audio, chunk_seconds=seconds)
+            second, _ = model.encode(audio, chunk_seconds=seconds)
+            self.assertTrue(mx.array_equal(first, second).item())
 
 if __name__ == "__main__":
     unittest.main()
