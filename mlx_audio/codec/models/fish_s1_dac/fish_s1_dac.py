@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional, Tuple, Union
@@ -332,7 +333,8 @@ class CausalConvNet(nn.Module):
                 x = mx.pad(x, [(0, 0), (0, 0), (self.padding, 0)])
             else:
                 x = mx.concatenate([self._buffer, x], axis=-1)
-            self._buffer = x[..., -self.padding :]
+            # A slice is a view that keeps all of x alive; copy the tail out.
+            self._buffer = mx.contiguous(x[..., -self.padding :])
         return self.conv(x)
 
     def reset_state(self):
@@ -892,6 +894,12 @@ class WindowLimitedTransformer(Transformer):
         x = self.look_ahead_conv(x)
         input_pos = mx.arange(x.shape[1], dtype=mx.int32)
         max_length = int(x.shape[1])
+        if self.freqs_cis is not None and max_length > self.freqs_cis.shape[0]:
+            # Indexing past the RoPE table is undefined in MLX (PyTorch raises).
+            raise ValueError(
+                f"{max_length} frames exceed the transformer's RoPE table of "
+                f"{self.freqs_cis.shape[0]} positions; stream longer inputs."
+            )
         if self.window_size is not None:
             mask = self.make_window_limited_mask(max_length)
         else:
@@ -938,7 +946,10 @@ class WindowLimitedTransformer(Transformer):
             x, cache = layer.step(x, freqs_cis, mask, cache)
             if self.window_size is not None:
                 keep = self.window_size - 1
-                cache = tuple(t[:, max(0, t.shape[1] - keep) :] for t in cache)
+                # Copied out of the views, which would keep the whole chunk's K/V.
+                cache = tuple(
+                    mx.contiguous(t[:, max(0, t.shape[1] - keep) :]) for t in cache
+                )
             new_caches.append(cache)
         self._cache = new_caches
 
@@ -1362,6 +1373,8 @@ class DAC(nn.Module):
             causal=causal,
         )
         self.frame_length = self.hop_length * 4
+        # Chunked encoding keeps streaming state on the encoder modules.
+        self._encode_lock = threading.Lock()
 
     def preprocess(self, audio_data: mx.array, sample_rate: Optional[int]) -> mx.array:
         if sample_rate is None:
@@ -1393,7 +1406,8 @@ class DAC(nn.Module):
 
         length = int(audio_data.shape[-1])
         right_pad = math.ceil(length / self.frame_length) * self.frame_length - length
-        audio_data = mx.pad(audio_data, [(0, 0), (0, 0), (0, right_pad)])
+        if right_pad:
+            audio_data = mx.pad(audio_data, [(0, 0), (0, 0), (0, right_pad)])
         if audio_lengths is None:
             audio_lengths = mx.array([length + right_pad], dtype=mx.int32)
 
@@ -1436,6 +1450,12 @@ class DAC(nn.Module):
         then sees the same inputs as in one pass over the whole input, so
         memory stays flat with the input length.
         """
+        with self._encode_lock:
+            return self._encode_chunks(audio_data, chunk, n_quantizers)
+
+    def _encode_chunks(
+        self, audio_data: mx.array, chunk: int, n_quantizers: Optional[int]
+    ) -> mx.array:
         stateful = self._encode_stateful_modules()
         for module in stateful:
             module.reset_state()
