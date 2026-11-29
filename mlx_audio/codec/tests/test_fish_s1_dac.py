@@ -444,5 +444,58 @@ class TestFishS1DAC(unittest.TestCase):
                     back = rows.astype(mx.bfloat16).astype(mx.float32)
                     self.assertTrue(mx.array_equal(back, rows).item())
 
+    def test_up_to_two_chunks_encode_in_one_pass(self):
+        # 257 frames with 200-frame chunks: chunked, the padded last chunk
+        # would cost two whole chunks, so it runs in one pass.
+        with mx.stream(mx.cpu):
+            model = _tiny_encoding_dac()
+            model.quantizer.post_module = WindowLimitedTransformer(
+                causal=True,
+                window_size=4,
+                input_dim=16,
+                config=ModelArgs(
+                    block_size=8, n_layer=1, n_head=2, dim=16,
+                    intermediate_size=32, head_dim=8,
+                ),
+            )
+            audio = _random_audio(4100)
+            one_pass, _ = model.encode(audio, chunk_seconds=None)
+            default, _ = model.encode(audio, chunk_seconds=_seconds(model, 200))
+            self.assertTrue(mx.array_equal(one_pass, default).item())
+            # The 8-row post_module table did not matter: encoding never
+            # builds the decode side, which the full quantizer call does.
+            with self.assertRaises(ValueError):
+                model.quantizer(model.encoder(audio[..., :4096]))
+
+    def test_one_pass_past_rope_table_falls_back_to_chunks(self):
+        with mx.stream(mx.cpu):
+            audio = _random_audio(4100)
+            reference, _ = _tiny_encoding_dac(block_size=4096).encode(
+                audio, chunk_seconds=None
+            )
+            model = _tiny_encoding_dac(block_size=600)
+            codes, _ = model.encode(audio, chunk_seconds=_seconds(model, 200))
+            self.assertTrue(mx.array_equal(codes, reference).item())
+
+    def test_quantizer_encode_matches_call_codes(self):
+        with mx.stream(mx.cpu):
+            model = _tiny_encoding_dac()
+            z = model.encoder(_random_audio(2048))
+            for n in (None, 1):
+                self.assertTrue(
+                    mx.array_equal(
+                        model.quantizer.encode(z, n_quantizers=n),
+                        model.quantizer(z, n_quantizers=n).codes,
+                    ).item()
+                )
+
+    def test_chunked_encode_restores_module_flags(self):
+        with mx.stream(mx.cpu):
+            model = _tiny_encoding_dac()
+            model.encode(_random_audio(2048), chunk_seconds=_seconds(model, 5))
+            for module in model._encode_stateful_modules():
+                self.assertFalse(module.eager_state)
+                self.assertFalse(getattr(module, "extend_rope", False))
+
 if __name__ == "__main__":
     unittest.main()

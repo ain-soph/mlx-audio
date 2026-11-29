@@ -259,8 +259,12 @@ class WNConvTranspose1d(_WeightNorm):
         return y.swapaxes(1, 2)
 
 
-# DAC.encode streams inputs longer than this through the causal codec in
-# chunks of this length, so its memory stays flat with the input length. In
+class RopeTableExceeded(ValueError):
+    """A one-pass transformer call is longer than its RoPE table."""
+
+
+# DAC.encode streams inputs longer than two of these through the causal codec
+# in chunks of this length, so its memory stays flat with the input length. In
 # float32 any length gives the one-pass codes; with MLX's TF32 matmuls (on by
 # default, MLX_ENABLE_TF32) chunks under ~20 s land on kernels further from
 # float32 than one pass is.
@@ -940,7 +944,7 @@ class WindowLimitedTransformer(Transformer):
         max_length = int(x.shape[1])
         if self.freqs_cis is not None and max_length > self.freqs_cis.shape[0]:
             # Indexing past the RoPE table is undefined in MLX (PyTorch raises).
-            raise ValueError(
+            raise RopeTableExceeded(
                 f"{max_length} frames exceed the transformer's RoPE table of "
                 f"{self.freqs_cis.shape[0]} positions; stream longer inputs."
             )
@@ -1127,6 +1131,14 @@ class DownsampleResidualVectorQuantize(nn.Module):
             codebook_loss=codebook_loss,
         )
 
+    def encode(self, z: mx.array, n_quantizers: Optional[int] = None) -> mx.array:
+        """The codes of __call__, without building the decode side
+        (post_module, upsample) that encoding never reads."""
+        for block in self.downsample:
+            for layer in block:
+                z = layer(z)
+        return self._codes(self.pre_module(z), n_quantizers)
+
     def encode_step(
         self, z: mx.array, n_quantizers: Optional[int] = None
     ) -> mx.array:
@@ -1138,7 +1150,9 @@ class DownsampleResidualVectorQuantize(nn.Module):
         for block in self.downsample:
             for layer in block:
                 z = _step(layer, z)
-        z = _step(self.pre_module, z)
+        return self._codes(_step(self.pre_module, z), n_quantizers)
+
+    def _codes(self, z: mx.array, n_quantizers: Optional[int]) -> mx.array:
         semantic_z, semantic_codes = self.semantic_quantizer(z)[:2]
         codes = self.quantizer(z - semantic_z, n_quantizers=n_quantizers)[1]
         return mx.concatenate([semantic_codes, codes], axis=1)
@@ -1447,9 +1461,10 @@ class DAC(nn.Module):
     ):
         """Audio [batch, 1, samples] -> (codes [batch, codebooks, frames], frames).
 
-        A causal codec encodes inputs longer than chunk_seconds in chunks
-        (see _encode_chunked) so memory does not grow with their length;
-        shorter inputs, or chunk_seconds=None, run in one pass as before.
+        A causal codec encodes inputs longer than two chunks (chunk_seconds
+        each) in chunks (see _encode_chunked), so memory does not grow with
+        their length; shorter inputs, or chunk_seconds=None, run in one pass
+        as before (in chunks too if one pass would run past a RoPE table).
         """
         if audio_data.ndim == 2:
             audio_data = audio_data[:, None, :]
@@ -1460,17 +1475,39 @@ class DAC(nn.Module):
             audio_lengths = mx.array([padded], dtype=mx.int32)
 
         chunk = self._encode_chunk_samples(chunk_seconds)
-        if chunk is not None and padded > chunk and not kwargs:
-            # Pads only the last chunk rather than copying the whole input.
+        streamable = chunk is not None and not kwargs
+        # Up to two chunks run in one pass: chunked, they would cost two whole
+        # chunks (the last one is padded to full length).
+        if streamable and padded > 2 * chunk:
             indices = self._encode_chunked(audio_data, padded, chunk, n_quantizers)
         else:
-            if padded > length:
-                audio_data = mx.pad(audio_data, [(0, 0), (0, 0), (0, padded - length)])
-            z = self.encoder(audio_data)
-            vq_results = self.quantizer(z, n_quantizers=n_quantizers, **kwargs)
-            indices = vq_results.codes
+            try:
+                indices = self._encode_one_pass(
+                    audio_data, length, padded, n_quantizers, **kwargs
+                )
+            except RopeTableExceeded:
+                # Raised while building the graph, before any work. Only a
+                # chunk_seconds near the table length gets here.
+                if not streamable:
+                    raise
+                indices = self._encode_chunked(audio_data, padded, chunk, n_quantizers)
         indices_lens = mx.ceil(audio_lengths / self.frame_length).astype(mx.int32)
         return indices, indices_lens
+
+    def _encode_one_pass(
+        self,
+        audio_data: mx.array,
+        length: int,
+        padded: int,
+        n_quantizers: Optional[int],
+        **kwargs,
+    ) -> mx.array:
+        if padded > length:
+            audio_data = mx.pad(audio_data, [(0, 0), (0, 0), (0, padded - length)])
+        z = self.encoder(audio_data)
+        if not kwargs and hasattr(self.quantizer, "encode"):
+            return self.quantizer.encode(z, n_quantizers=n_quantizers)
+        return self.quantizer(z, n_quantizers=n_quantizers, **kwargs).codes
 
     def _encode_chunk_samples(self, chunk_seconds: Optional[float]) -> Optional[int]:
         if chunk_seconds is None or not self.causal:
@@ -1516,11 +1553,13 @@ class DAC(nn.Module):
         n_quantizers: Optional[int],
     ) -> mx.array:
         stateful = self._encode_stateful_modules()
+        flags = [(m, m.eager_state, getattr(m, "extend_rope", None)) for m in stateful]
         for module in stateful:
             module.reset_state()
-            # Encode-side only. Evaluating the carried state as it is made
-            # frees each layer's input early; continuing the RoPE table keeps
-            # the codes of inputs past it independent of chunk_seconds.
+            # Encode-side only, restored afterwards. Evaluating the carried
+            # state as it is made frees each layer's input early; continuing
+            # the RoPE table keeps the codes of inputs past it independent of
+            # chunk_seconds.
             module.eager_state = True
             if isinstance(module, WindowLimitedTransformer):
                 module.extend_rope = True
@@ -1549,8 +1588,11 @@ class DAC(nn.Module):
                 mx.eval(codes, state)
                 pieces.append(codes)
         finally:
-            for module in stateful:
+            for module, eager, extend in flags:
                 module.reset_state()
+                module.eager_state = eager
+                if extend is not None:
+                    module.extend_rope = extend
         # Every chunk gives the same number of frames; keep those of the input.
         keep = padded * int(pieces[0].shape[-1]) // chunk
         return mx.concatenate(pieces, axis=-1)[..., :keep]
