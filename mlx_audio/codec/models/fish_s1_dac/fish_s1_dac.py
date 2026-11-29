@@ -260,8 +260,11 @@ class WNConvTranspose1d(_WeightNorm):
 
 
 # DAC.encode streams inputs longer than this through the causal codec in
-# chunks of this length, so its memory stays flat with the input length.
-ENCODE_CHUNK_SECONDS = 30.0
+# chunks of this length, so its memory stays flat with the input length. In
+# float32 any length gives the one-pass codes; with MLX's TF32 matmuls (on by
+# default, MLX_ENABLE_TF32) chunks under ~20 s land on kernels further from
+# float32 than one pass is.
+ENCODE_CHUNK_SECONDS = 20.0
 
 
 def _step(layer: nn.Module, x: mx.array) -> mx.array:
@@ -1443,16 +1446,17 @@ class DAC(nn.Module):
             audio_data = audio_data[:, None, :]
 
         length = int(audio_data.shape[-1])
-        right_pad = math.ceil(length / self.frame_length) * self.frame_length - length
-        if right_pad:
-            audio_data = mx.pad(audio_data, [(0, 0), (0, 0), (0, right_pad)])
+        padded = math.ceil(length / self.frame_length) * self.frame_length
         if audio_lengths is None:
-            audio_lengths = mx.array([length + right_pad], dtype=mx.int32)
+            audio_lengths = mx.array([padded], dtype=mx.int32)
 
         chunk = self._encode_chunk_samples(chunk_seconds)
-        if chunk is not None and audio_data.shape[-1] > chunk and not kwargs:
-            indices = self._encode_chunked(audio_data, chunk, n_quantizers)
+        if chunk is not None and padded > chunk and not kwargs:
+            # Pads only the last chunk rather than copying the whole input.
+            indices = self._encode_chunked(audio_data, padded, chunk, n_quantizers)
         else:
+            if padded > length:
+                audio_data = mx.pad(audio_data, [(0, 0), (0, 0), (0, padded - length)])
             z = self.encoder(audio_data)
             vq_results = self.quantizer(z, n_quantizers=n_quantizers, **kwargs)
             indices = vq_results.codes
@@ -1480,7 +1484,11 @@ class DAC(nn.Module):
         return found
 
     def _encode_chunked(
-        self, audio_data: mx.array, chunk: int, n_quantizers: Optional[int]
+        self,
+        audio_data: mx.array,
+        padded: int,
+        chunk: int,
+        n_quantizers: Optional[int],
     ) -> mx.array:
         """Streams frame_length-aligned chunks through the causal encoder and
         the quantizer's downsample + pre_module, carrying each conv's left
@@ -1489,10 +1497,14 @@ class DAC(nn.Module):
         memory stays flat with the input length.
         """
         with self._encode_lock:
-            return self._encode_chunks(audio_data, chunk, n_quantizers)
+            return self._encode_chunks(audio_data, padded, chunk, n_quantizers)
 
     def _encode_chunks(
-        self, audio_data: mx.array, chunk: int, n_quantizers: Optional[int]
+        self,
+        audio_data: mx.array,
+        padded: int,
+        chunk: int,
+        n_quantizers: Optional[int],
     ) -> mx.array:
         stateful = self._encode_stateful_modules()
         for module in stateful:
@@ -1503,8 +1515,13 @@ class DAC(nn.Module):
                 module.extend_rope = True
         pieces = []
         try:
-            for start in range(0, int(audio_data.shape[-1]), chunk):
-                z = self.encoder.step(audio_data[..., start : start + chunk])
+            length = int(audio_data.shape[-1])
+            for start in range(0, padded, chunk):
+                stop = min(start + chunk, padded)
+                piece = audio_data[..., start : min(stop, length)]
+                if stop > length:
+                    piece = mx.pad(piece, [(0, 0), (0, 0), (0, stop - length)])
+                z = self.encoder.step(piece)
                 codes = self.quantizer.encode_step(z, n_quantizers)
                 state = []
                 for module in stateful:
