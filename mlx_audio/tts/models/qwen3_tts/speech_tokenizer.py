@@ -1016,6 +1016,9 @@ class Qwen3TTSSpeechTokenizerEncoder(nn.Module):
             dim_feedforward=config.intermediate_size,
             conv_layout=True,
             rope_traditional=False,
+            # The reference MimiModel takes hidden_act from the config: "gelu" is the
+            # exact (erf) GELU; TransformerConfig defaults to the approximation.
+            gelu="tanh" if "tanh" in config.hidden_act or config.hidden_act == "gelu_new" else "erf",
         )
         self.encoder_transformer = ProjectedTransformer(
             transformer_cfg,
@@ -1042,26 +1045,78 @@ class Qwen3TTSSpeechTokenizerEncoder(nn.Module):
         )
 
         self.encoder_cache = self.encoder_transformer.make_cache()
+        self.encoder_hop = math.prod(config.upsampling_ratios)
 
-    def encode(self, audio: mx.array) -> mx.array:
+    # SEANet frames (25 Hz) per encoder chunk: 10 s of audio. A longer input is
+    # encoded chunk by chunk, so the SEANet activations (~0.12 GB per second of
+    # float32 audio in one pass) stay bounded by the chunk.
+    encode_chunk_frames = 250
+    # Left context per chunk, in frames. The SEANet receptive field is 4280
+    # samples (< 5 frames of 960), so 8 frames make every kept frame exact.
+    encode_context_frames = 8
+
+    def encode_latent(
+        self, audio: mx.array, chunk_frames: Optional[int] = None
+    ) -> mx.array:
+        """SEANet + transformer: [batch, 1, samples] -> [batch, hidden, frames].
+
+        Attention is full causal, deliberately without the config's
+        sliding_window (250 frames = 10 s): the reference qwen-tts runs this
+        MimiModel with transformers 4.57.3, whose eager / sdpa attention ignores
+        sliding_window (and qwen-tts builds the encoder with sdpa whatever
+        attn_implementation is requested), so its codes of a clip longer than
+        10 s come from full causal attention. QwenLM/Qwen3-TTS#360 keeps full
+        attention for the same reason when moving to transformers 5.
+
+        Audio longer than `chunk_frames` SEANet frames is encoded in chunks:
+        each chunk runs SEANet with `encode_context_frames` frames of left
+        context (dropped afterwards) and the transformer with the KV cache of
+        all earlier frames, which equals the single pass up to rounding.
+        """
+        chunk_frames = chunk_frames or self.encode_chunk_frames
+        self.encoder.reset_state()
+        for c in self.encoder_cache:
+            _reset_kv_cache(c)
+        hop = self.encoder_hop
+        n = audio.shape[-1]
+        if n <= chunk_frames * hop:
+            xs = self.encoder(audio)
+            seq_len = xs.shape[-1]  # NCL format, time is last dim
+            mask = mx.full((seq_len, seq_len), -mx.inf, dtype=xs.dtype)
+            mask = mx.triu(mask, k=1)  # Upper triangle = -inf, rest 0
+            mask = mask[None, None, :, :]  # [1, 1, seq_len, seq_len]
+            return self.encoder_transformer(
+                xs, cache=self.encoder_cache, mask=mask
+            )[0]
+
+        outs = []
+        for start in range(0, n, chunk_frames * hop):
+            ctx = min(start, self.encode_context_frames * hop)
+            xs = self.encoder(audio[..., start - ctx : start + chunk_frames * hop])
+            xs = xs[..., ctx // hop :]
+            t, offset = xs.shape[-1], self.encoder_cache[0].offset
+            q_pos = mx.arange(offset, offset + t)
+            k_pos = mx.arange(offset + t)
+            mask = mx.where(k_pos[None, :] <= q_pos[:, None], 0.0, -mx.inf)
+            mask = mask.astype(xs.dtype)[None, None, :, :]
+            ys = self.encoder_transformer(xs, cache=self.encoder_cache, mask=mask)[0]
+            mx.eval(ys, [(c.keys, c.values) for c in self.encoder_cache])
+            outs.append(ys)
+        return mx.concatenate(outs, axis=-1)
+
+    def encode(self, audio: mx.array, chunk_frames: Optional[int] = None) -> mx.array:
         """Encode audio waveform to codes.
 
         Args:
             audio: [batch, 1, samples] audio waveform
+            chunk_frames: SEANet frames per chunk (default encode_chunk_frames)
 
         Returns:
             codes: [batch, num_quantizers, time]
         """
-        self.encoder.reset_state()
+        xs = self.encode_latent(audio, chunk_frames)
         for c in self.encoder_cache:
-            _reset_kv_cache(c)
-        xs = self.encoder(audio)
-        # Create causal attention mask (the model was trained with causal attention)
-        seq_len = xs.shape[-1]  # NCL format, time is last dim
-        mask = mx.full((seq_len, seq_len), -mx.inf, dtype=xs.dtype)
-        mask = mx.triu(mask, k=1)  # Upper triangle = -inf, lower triangle + diag = 0
-        mask = mask[None, None, :, :]  # [1, 1, seq_len, seq_len]
-        xs = self.encoder_transformer(xs, cache=self.encoder_cache, mask=mask)[0]
+            _reset_kv_cache(c)  # drop the reference's keys and values
         xs = self.downsample(xs)
         codes = self.quantizer.encode(xs)
         return codes[:, : self.valid_num_quantizers, :]

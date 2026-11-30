@@ -5,9 +5,13 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 
-from mlx_audio.tts.models.qwen3_tts.config import Qwen3TTSTokenizerDecoderConfig
+from mlx_audio.tts.models.qwen3_tts.config import (
+    Qwen3TTSTokenizerDecoderConfig,
+    Qwen3TTSTokenizerEncoderConfig,
+)
 from mlx_audio.tts.models.qwen3_tts.qwen3_tts import Model, mel_spectrogram
 from mlx_audio.tts.models.qwen3_tts.speaker_encoder import (
     TimeDelayNetBlock,
@@ -17,6 +21,7 @@ from mlx_audio.tts.models.qwen3_tts.speech_tokenizer import (
     DecoderBlockUpsample,
     DecoderTransformer,
     Qwen3TTSSpeechTokenizer,
+    Qwen3TTSSpeechTokenizerEncoder,
 )
 
 
@@ -1375,6 +1380,80 @@ class TestQwen3TTSDecodeValidLength(unittest.TestCase):
                 audio = model._decode_chunk(codes)
 
                 self.assertEqual(audio.shape[0], 4 * 4)
+
+
+class TestSpeechTokenizerEncoderAttention(unittest.TestCase):
+    """The reference encoder (qwen-tts on transformers 4.57.3) attends to every
+    earlier frame: its sliding_window is not applied. Long inputs are encoded in
+    chunks that match the single pass."""
+
+    def setUp(self):
+        mx.random.seed(0)
+        self.window = 8
+        self.config = Qwen3TTSTokenizerEncoderConfig(
+            hidden_size=16,
+            intermediate_size=32,
+            head_dim=8,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            num_hidden_layers=2,
+            num_filters=4,
+            codebook_dim=8,
+            codebook_size=16,
+            num_quantizers=4,
+            sliding_window=self.window,
+            layer_scale_initial_scale=1.0,
+        )
+        self.model = Qwen3TTSSpeechTokenizerEncoder(self.config)
+        self.hop = self.model.encoder_hop
+
+    def _audio(self, frames):
+        return mx.random.normal((1, 1, int(frames * self.hop)))
+
+    def _masked(self, audio, window=None):
+        for c in self.model.encoder_cache:
+            c.keys, c.values, c.offset = None, None, 0
+        xs = self.model.encoder(audio)
+        t = xs.shape[-1]
+        d = np.arange(t)[:, None] - np.arange(t)[None, :]
+        allowed = d >= 0
+        if window is not None:
+            allowed &= d < window
+        mask = mx.array(np.where(allowed, 0.0, -np.inf).astype(np.float32))
+        return np.array(
+            self.model.encoder_transformer(
+                xs, cache=self.model.encoder_cache, mask=mask[None, None]
+            )[0]
+        )
+
+    def test_exact_gelu(self):
+        layer = self.model.encoder_transformer.transformer.layers[0]
+        self.assertIs(layer.gating.activation, nn.gelu)
+
+    def test_longer_than_window_is_full_causal(self):
+        audio = self._audio(4 * self.window)
+        out = np.array(self.model.encode_latent(audio, chunk_frames=1000))
+        np.testing.assert_allclose(out, self._masked(audio), atol=1e-5)
+        windowed = self._masked(audio, self.window)
+        np.testing.assert_allclose(
+            out[..., : self.window], windowed[..., : self.window], atol=1e-5
+        )
+        self.assertGreater(
+            np.abs(out[..., self.window :] - windowed[..., self.window :]).max(), 1e-3
+        )
+
+    def test_within_window_mask_does_not_matter(self):
+        audio = self._audio(self.window)
+        out = np.array(self.model.encode_latent(audio))
+        np.testing.assert_allclose(out, self._masked(audio, self.window), atol=1e-5)
+
+    def test_chunked_matches_single_pass(self):
+        audio = self._audio(40.3)
+        single = np.array(self.model.encode_latent(audio, chunk_frames=1000))
+        for chunk in (7, 13, 40):
+            chunked = np.array(self.model.encode_latent(audio, chunk_frames=chunk))
+            self.assertEqual(chunked.shape, single.shape)
+            np.testing.assert_allclose(chunked, single, atol=1e-5)
 
 
 if __name__ == "__main__":
